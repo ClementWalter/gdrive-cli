@@ -49,6 +49,7 @@ class StubChat:
         self._spaces = spaces
         self._messages = messages or {}
         self._mode = None
+        self.posted = []
 
     def spaces(self):
         self._mode = "spaces"
@@ -78,6 +79,11 @@ class StubChat:
 
     def get(self, name):
         return _Call(next(s for s in self._spaces if s["name"] == name))
+
+    def create(self, parent, body):
+        self.posted.append((parent, body["text"]))
+        return _Call({"name": f"{parent}/messages/new", "createTime": "2026-11-24T11:00:00Z",
+                      "sender": {"displayName": "Me"}, "text": body["text"]})
 
 
 def _space(sid, name, active, space_type="SPACE"):
@@ -109,7 +115,7 @@ def stub(spaces):
 @pytest.fixture
 def run(stub, monkeypatch):
     """Invoke the CLI with the stub as the Chat service."""
-    monkeypatch.setattr(g, "_chat_service", lambda account: stub)
+    monkeypatch.setattr(g, "_chat_service", lambda account, scopes=g.CHAT_SCOPES: stub)
     monkeypatch.setattr(g, "_get_default_account", lambda: "default")
     monkeypatch.setattr(g, "_maybe_migrate_legacy_config", lambda: None)
     runner = CliRunner()
@@ -222,3 +228,46 @@ def test_read_json_by_name(run):
 def test_read_text_shows_sender_and_text(run):
     result = run("chat", "read", "spaces/A", "--limit", "1")
     assert "10:04 Person 4: msg 4" in result.output
+
+
+def test_send_without_yes_posts_nothing(run, stub):
+    run("chat", "send", "Planning Review", "hello")
+    assert stub.posted == []
+
+
+def test_send_without_yes_shows_the_target(run):
+    result = run("chat", "send", "Planning Review", "hello")
+    assert "Would post to Planning Review - Nov 24 (spaces/A)" in result.output
+
+
+def test_send_yes_posts_to_the_resolved_space(run, stub):
+    run("chat", "send", "Weekly Sync", "hello", "--latest", "--yes")
+    assert stub.posted == [("spaces/NEW", "hello")]
+
+
+def test_send_yes_json_reports_the_message(run):
+    result = run("chat", "send", "spaces/A", "hello", "--yes", "--json")
+    assert json.loads(result.output)["name"] == "spaces/A/messages/new"
+
+
+def test_send_reads_the_message_from_a_file(run, stub, tmp_path):
+    draft = tmp_path / "msg.md"
+    draft.write_text("from a file\n")
+    run("chat", "send", "spaces/A", "--file", str(draft), "--yes")
+    assert stub.posted == [("spaces/A", "from a file")]
+
+
+def test_send_needs_text_or_file(run):
+    result = run("chat", "send", "spaces/A")
+    assert "Give the message as TEXT or --file" in result.output
+
+
+def test_chat_service_refuses_send_without_create_scope(monkeypatch):
+    creds = Credentials(token="t", scopes=g.CHAT_SCOPES)
+    monkeypatch.setattr(g, "_get_credentials", lambda account: creds)
+    with pytest.raises(click.ClickException, match="Connect it again"):
+        g._chat_service("work", g.CHAT_SCOPES + g.CHAT_SEND_SCOPES)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q"]))

@@ -28,6 +28,7 @@ SCOPE_LABELS = {
     "https://www.googleapis.com/auth/spreadsheets": "See, edit, create, and delete all your Google Sheets spreadsheets",
     "https://www.googleapis.com/auth/chat.spaces.readonly": "View chat and spaces in Google Chat",
     "https://www.googleapis.com/auth/chat.messages.readonly": "See messages as well as their reactions and message content in Google Chat",
+    "https://www.googleapis.com/auth/chat.messages.create": "Compose and send messages in Google Chat",
 }
 
 

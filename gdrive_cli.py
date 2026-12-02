@@ -54,15 +54,18 @@ from rich.table import Table
 logger = logging.getLogger(__name__)
 console = Console()
 
-# Full Drive access (covers Docs export), full Sheets access, read-only Google Chat.
+# Full Drive access (covers Docs export), full Sheets access, Google Chat read and post.
 CHAT_SCOPES = [
     "https://www.googleapis.com/auth/chat.spaces.readonly",
     "https://www.googleapis.com/auth/chat.messages.readonly",
 ]
+# Separate so tokens granted only the read scopes keep reading.
+CHAT_SEND_SCOPES = ["https://www.googleapis.com/auth/chat.messages.create"]
 SCOPES = [
     "https://www.googleapis.com/auth/drive",
     "https://www.googleapis.com/auth/spreadsheets",
     *CHAT_SCOPES,
+    *CHAT_SEND_SCOPES,
 ]
 
 # Set in cli() — when True, never open a browser for OAuth.
@@ -483,13 +486,13 @@ MEET_SPACE_NAME = re.compile(r" - (?:[A-Z][a-z]{2,4}\.? \d{1,2}|\d{1,2} [A-Za-z]
 CHAT_SPACE_URL = re.compile(r"(?:chat|mail)\.google\.com/\S*?(?:room|space|chat)/([A-Za-z0-9_-]{9,})")
 
 
-def _chat_service(account: str):
-    """Build an authenticated Google Chat API v1 client; old tokens lack the Chat scopes."""
+def _chat_service(account: str, scopes: list[str] = CHAT_SCOPES):
+    """Build an authenticated Google Chat API v1 client; old tokens lack some Chat scopes."""
     creds = _get_credentials(account)
     granted = set(getattr(creds, "scopes", None) or [])
-    if isinstance(creds, Credentials) and not set(CHAT_SCOPES) <= granted:
+    if isinstance(creds, Credentials) and not set(scopes) <= granted:
         raise click.ClickException(
-            f"Account '{account}' was connected before Google Chat access existed.\n"
+            f"Account '{account}' was connected without this Google Chat access.\n"
             f"  Connect it again and tick the Google Chat boxes: gdrive --account {account} connect"
         )
     return build("chat", "v1", credentials=creds)
@@ -1982,9 +1985,9 @@ def sheets_format(
 # -- Chat subgroup ----------------------------------------------------------
 
 
-@cli.group(epilog="\b\nExamples:\n  gdrive chat spaces --meet\n  gdrive chat read 'Team Weekly' --latest")
+@cli.group(epilog="\b\nExamples:\n  gdrive chat spaces --meet\n  gdrive chat read 'Team Weekly' --latest\n  gdrive chat send 'Team Weekly' 'Slides: https://...' --latest --yes")
 def chat() -> None:
-    """Google Chat spaces and messages (read-only), including Google Meet chats."""
+    """Google Chat spaces and messages, including Google Meet chats."""
 
 
 @chat.command("spaces", epilog="\b\nExamples:\n  gdrive chat spaces --meet --limit 20\n  gdrive chat spaces --query 'weekly' --since 2026-11-01 --json")
@@ -2082,6 +2085,46 @@ def chat_read(ctx, space: str, latest: bool, since: str | None, limit: int, as_j
             for a in m["attachments"]
         )
         console.print(f"[dim]{stamp[11:16]}[/dim] [cyan]{m['sender']}[/cyan]: {m['text']}{files}", markup=True, highlight=False)
+
+
+@chat.command("send", epilog="\b\nExamples:\n  gdrive chat send spaces/AAAAbCdEfGh 'Back in 5'\n  gdrive chat send 'Weekly Sync' 'Notes: https://...' --latest --yes\n  gdrive chat send 'Weekly Sync' --latest --file msg.md --yes --json")
+@click.argument("space")
+@click.argument("text", required=False)
+@click.option("--file", "text_file", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Read the message from this file instead of TEXT.")
+@click.option("--latest", is_flag=True, help="When several space names match, post to the most recently active one.")
+@click.option("--yes", is_flag=True, help="Post the message; without it, only show what would be posted.")
+@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON")
+@click.pass_context
+def chat_send(ctx, space: str, text: str | None, text_file: Path | None, latest: bool, yes: bool, as_json: bool) -> None:
+    """Post a message as you to a Chat space (dry run unless --yes).
+
+    SPACE is resolved like `chat read`: an ID, a URL or part of the name. A
+    Google Meet chat shows the message in the call's chat panel.
+    """
+    if (text is None) == (text_file is None):
+        raise click.UsageError("Give the message as TEXT or --file, not both.")
+    body = (text if text is not None else text_file.read_text()).strip()
+    if not body:
+        raise click.UsageError("The message is empty.")
+    account = ctx.obj["account"]
+    # A dry run only reads, so it works before the send scope is granted.
+    service = _chat_service(account, CHAT_SCOPES + CHAT_SEND_SCOPES if yes else CHAT_SCOPES)
+    try:
+        found = _resolve_space(service, space, latest)
+        if not yes:
+            if as_json:
+                click.echo(json.dumps({"sent": False, "space": found.get("name"), "displayName": found.get("displayName"), "text": body}, indent=2))
+            else:
+                click.echo(f"Would post to {found.get('displayName') or found['name']} ({found['name']}):\n{body}\nRe-run with --yes.")
+            return
+        message = service.spaces().messages().create(parent=found["name"], body={"text": body}).execute()
+    except HttpError as exc:
+        raise click.ClickException(_friendly_http_error(exc, account, "Google Chat API")) from exc
+    row = _message_row(message)
+    if as_json:
+        click.echo(json.dumps({"sent": True, "space": found.get("name"), "displayName": found.get("displayName"), **row}, indent=2))
+        return
+    click.echo(f"Posted to {found.get('displayName') or found['name']}: {row['name']}")
 
 
 # -- Pipeline subgroup ------------------------------------------------------

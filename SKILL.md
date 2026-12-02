@@ -121,9 +121,11 @@ gdrive auth login --account work --login-hint <email>
 - `https://www.googleapis.com/auth/spreadsheets`
 - `https://www.googleapis.com/auth/chat.spaces.readonly`
 - `https://www.googleapis.com/auth/chat.messages.readonly`
+- `https://www.googleapis.com/auth/chat.messages.create`
 
 A token connected before the Chat scopes existed keeps working for Drive and
-Sheets; `chat` commands then fail naming `gdrive --account <name> connect`.
+Sheets; `chat` commands (and `chat send --yes` on a token without the
+create scope) then fail naming `gdrive --account <name> connect`.
 
 ### Setting Up Google Cloud Credentials
 
@@ -247,7 +249,7 @@ gdrive pipeline pdf-to-table --file-id <PDF_FILE_ID>
 gdrive pipeline folder-summary --folder-id <FOLDER_ID>
 ```
 
-### Chat Operations (read-only)
+### Chat Operations
 
 Google Meet keeps the in-call chat of a calendar meeting in a Chat space named
 `<meeting title> - <date>` (e.g. `Team Weekly - Nov 18`, `Sprint Demo - 20 Nov`).
@@ -263,6 +265,10 @@ gdrive --account foo chat spaces --query weekly --since 2026-11-01 --json
 gdrive --account foo chat read 'Planning Review - Nov 24'
 gdrive --account foo chat read 'Weekly Sync' --latest --json
 gdrive --account foo chat read spaces/AAAAbCdEfGh --since 2026-11-24T10:00:00Z --limit 50
+
+# Post as you (dry run unless --yes); in a Meet chat it shows in the call's chat panel
+gdrive --account foo chat send 'Weekly Sync' 'Slides: https://...' --latest
+gdrive --account foo chat send spaces/AAAAbCdEfGh --file msg.md --yes --json
 ```
 
 ## Recipes

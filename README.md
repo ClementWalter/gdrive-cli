@@ -5,7 +5,7 @@
 Terminal access to Google Drive, Docs, Sheets and Chat using a desktop OAuth
 token. Search (including raw Drive v3 `q=`, `fullText`, `modifiedTime`, shared
 drives), read docs, download files, rename, extract PDFs, read/write Sheets, and
-read Google Chat spaces, including the chats of Google Meet calls.
+read and post to Google Chat spaces, including the chats of Google Meet calls.
 
 The tool is exposed both as a standalone CLI and as a
 [Claude Code](https://claude.com/claude-code) skill (see
@@ -118,9 +118,10 @@ gdrive --account foo drive get ID --json --permissions
 gdrive --account foo drive comments ID --json
 gdrive --account foo drive rename ID "New title" --json
 
-# Google Chat (read-only): Meet chats are spaces named "<meeting title> - <date>"
+# Google Chat: Meet chats are spaces named "<meeting title> - <date>"
 gdrive --account foo chat spaces --meet --limit 20
 gdrive --account foo chat read 'Weekly Sync' --latest --json
+gdrive --account foo chat send 'Weekly Sync' 'Back in 5' --latest --yes
 ```
 
 ## Credential synchronization
