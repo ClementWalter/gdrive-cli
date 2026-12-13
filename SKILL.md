@@ -3,11 +3,15 @@ name: gdrive-cli
 description: >
   Google Drive gateway. Use when the user wants to read Google Docs, find/search
   files in Google Drive, read spreadsheets, read PDFs, extract data, or
-  fill/compute Google Sheets formulas, or read Google Chat spaces and the chat of
-  a Google Meet call. Triggers: "read google doc", "find spreadsheet", "search
-  drive", "fill sheet from PDF", "compute sheet", "extract PDF to sheets",
-  "gdrive", "read sheet", "update sheet", "google docs", "google drive", "meet
-  chat", "what was said in the meeting chat", "google chat".
+  fill/compute Google Sheets formulas, read Google Chat spaces and the chat of
+  a Google Meet call, or read and manage Google Calendar (agenda, event details,
+  free slots, create / move / delete events, accept or decline invitations).
+  Triggers: "read google doc", "find spreadsheet", "search drive", "fill sheet
+  from PDF", "compute sheet", "extract PDF to sheets", "gdrive", "read sheet",
+  "update sheet", "google docs", "google drive", "meet chat", "what was said in
+  the meeting chat", "google chat", "my calendar", "what's on my agenda",
+  "when am I free", "find a slot with", "book a meeting", "schedule a call",
+  "move this meeting", "cancel the meeting", "accept the invite".
 allowed-tools:
   - Bash
   - Read
@@ -18,8 +22,8 @@ allowed-tools:
 
 # Google Drive Gateway
 
-Read Google Docs, search Drive, extract PDFs, read/write Google Sheets, and
-read Google Chat (including Google Meet chats). Supports multiple Google
+Read Google Docs, search Drive, extract PDFs, read/write Google Sheets, read
+Google Chat (including Google Meet chats), and read and write Google Calendar. Supports multiple Google
 accounts.
 
 **This CLI is the only Drive access path.** Do not use a Google Drive MCP
@@ -122,16 +126,19 @@ gdrive auth login --account work --login-hint <email>
 - `https://www.googleapis.com/auth/chat.spaces.readonly`
 - `https://www.googleapis.com/auth/chat.messages.readonly`
 - `https://www.googleapis.com/auth/chat.messages.create`
+- `https://www.googleapis.com/auth/calendar`
 
-A token connected before the Chat scopes existed keeps working for Drive and
-Sheets; `chat` commands (and `chat send --yes` on a token without the
-create scope) then fail naming `gdrive --account <name> connect`.
+A token connected before the Chat or Calendar scopes existed keeps working for
+Drive and Sheets; `chat` and `calendar` commands (and `chat send --yes` on a
+token without the create scope) then fail naming
+`gdrive --account <name> connect`, which re-consents with every scope.
 
 ### Setting Up Google Cloud Credentials
 
 1. Go to [Google Cloud Console](https://console.cloud.google.com/)
 2. Create or select a project
-3. Enable **Google Drive API**, **Google Sheets API** and **Google Chat API**
+3. Enable **Google Drive API**, **Google Sheets API**, **Google Chat API** and
+   **Google Calendar API**
 4. Create **OAuth 2.0 Client ID** (Desktop application)
 5. Download the JSON and save it under the per-user config dir — **never inside
    the skill directory, which is a git repo**:
@@ -152,6 +159,10 @@ create scope) then fail naming `gdrive --account <name> connect`.
   `{q, n, files}` and are empty-safe (`n: 0`); `sheets read --json` is a list of
   rows (`[]` on an empty range).
 - `--limit 0` on `drive search` pages until empty.
+- `calendar` commands follow the agent standard: default output is one line per
+  event (`when  title (my answer)<TAB>event id[<TAB>calendar id]`), `--json` is
+  normalized (stable keys, times with the calendar's UTC offset), `--raw` is the
+  API document, `--pretty` a rich table for a human.
 - Big reads (long docs, folder dumps) go to a file and are read from there:
   `gdrive docs read --doc-id ID --format markdown > doc.md`.
 - `--debug` turns on DEBUG logging (stderr).
@@ -271,6 +282,40 @@ gdrive --account foo chat send 'Weekly Sync' 'Slides: https://...' --latest
 gdrive --account foo chat send spaces/AAAAbCdEfGh --file msg.md --yes --json
 ```
 
+### Calendar Operations
+
+Times accept `now`, `+2d` / `-3h` / `+30m` / `+1w`, `today`, `tomorrow`, a
+weekday (its next occurrence, today included), `YYYY-MM-DD`, any of those
+followed by `HH:MM`, or RFC 3339. Naive times are read in the calendar's zone
+(`--tz` overrides). A relative `--to` / `--end` counts from `--from` / `--start`.
+`-c/--calendar` takes an id, `primary`, part of a calendar's name, or a
+colleague's email. Every write is a dry run printing the request unless `--yes`;
+`--no-notify` skips the guests' emails.
+
+```bash
+# Read
+gdrive --account foo calendar calendars                       # ids, access, zone
+gdrive --account foo calendar events                          # today + 7 days, primary
+gdrive --account foo calendar events --from monday --to +5d --all --hide-declined
+gdrive --account foo calendar events -c 'Team' -q standup --json
+gdrive --account foo calendar events -c someone@example.com --from tomorrow --to +1d
+gdrive --account foo calendar event EVENT_ID OTHER_ID          # attendees, Meet, description
+gdrive --account foo calendar event 'https://www.google.com/calendar/event?eid=...'
+gdrive --account foo calendar free --who a@example.com --who b@example.com --duration 45m --from tomorrow --to +3d
+gdrive --account foo calendar free --busy --who a@example.com  # raw busy intervals
+
+# Write (dry run unless --yes)
+gdrive --account foo calendar create --title Sync --start 'tomorrow 14:00' --duration 30m \
+  --attendee a@example.com --meet --description-file agenda.md --yes
+gdrive --account foo calendar create --title Off --start 2026-12-24 --end 2026-12-26 --all-day --yes
+gdrive --account foo calendar create --title Weekly --start 'monday 09:30' --duration 15m \
+  --repeat 'RRULE:FREQ=WEEKLY;COUNT=10' --yes
+gdrive --account foo calendar update EVENT_ID --start 'thursday 16:00' --yes   # keeps its length
+gdrive --account foo calendar update EVENT_ID --add-attendee c@example.com --remove-attendee d@example.com --yes
+gdrive --account foo calendar delete EVENT_ID OTHER_ID --yes
+gdrive --account foo calendar respond EVENT_ID OTHER_ID accept --yes          # accept|decline|tentative
+```
+
 ## Recipes
 
 ```bash
@@ -291,6 +336,17 @@ gdrive --account foo pipeline folder-summary --folder-id FOLDER_ID
 
 # "What was said in the chat of today's <meeting>?"
 gdrive --account foo chat read '<meeting title>' --latest
+
+# "What's on my agenda this week?"
+gdrive --account foo calendar events --from monday --to +5d --all --hide-declined
+
+# "Find 30 min with A and B this week and book it"
+gdrive --account foo calendar free --who a@example.com --who b@example.com --duration 30m --json
+gdrive --account foo calendar create --title '...' --start '<slot start>' --duration 30m \
+  --attendee a@example.com --attendee b@example.com --meet          # dry run, then --yes
+
+# "Which invitations haven't I answered?"
+gdrive --account foo calendar events --to +14d --json | jq -r '.events[] | select(.myResponse == "needsAction") | .id'
 ```
 
 ## Gotchas
@@ -324,6 +380,21 @@ gdrive --account foo chat read '<meeting title>' --latest
   Heights persist, so reset a block to its baseline before growing individual
   rows, or a row that loses content stays tall. `format` prints the resulting
   pixel heights, so the outcome is verified rather than assumed.
+
+- **Calendar: patching attendees replaces the whole list.** `update
+  --add-attendee/--remove-attendee` and `respond` read the event first and send
+  the full list back, so other guests' answers are kept; do not hand-build an
+  `attendees` body.
+- **Calendar: recurring events.** `events` expands series into instances
+  (`singleEvents`), each with its own id and a `recurringEventId`. Updating or
+  deleting an instance id touches that occurrence only; pass the
+  `recurringEventId` to change the whole series.
+- **Calendar: `free` fails on an unreadable `--who`.** Google's free/busy answers
+  `notFound` for people outside the organization who have not shared their
+  calendar; their time would otherwise look free, so the command errors and
+  names them.
+- **Calendar: all-day `--end` is the last day, inclusive.** The API's end date is
+  exclusive; the CLI adds the day.
 
 - **Meet chat detection is by name.** The Chat API has no meeting marker, so
   `--meet` matches the ` - <date>` suffix Meet gives the space. A recurring

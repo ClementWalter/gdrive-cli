@@ -29,6 +29,7 @@ SCOPE_LABELS = {
     "https://www.googleapis.com/auth/chat.spaces.readonly": "View chat and spaces in Google Chat",
     "https://www.googleapis.com/auth/chat.messages.readonly": "See messages as well as their reactions and message content in Google Chat",
     "https://www.googleapis.com/auth/chat.messages.create": "Compose and send messages in Google Chat",
+    "https://www.googleapis.com/auth/calendar": "See, edit, share, and permanently delete all the calendars you can access using Google Calendar",
 }
 
 
@@ -90,7 +91,7 @@ def guide(client_label: str | None, project_id: str | None, accounts: list[str],
         lines.append(f"- OAuth client: configured ({client_label}" + (f", project `{project_id}`" if project_id else "") + ").")
     elif email_client:
         lines.append(f"- OAuth client: none for Drive yet, but the Email extension has one ({email_client}); "
-                     "`connect` reuses it, so skip to step 7 after enabling the Drive and Sheets APIs in that same project (step 2).")
+                     "`connect` reuses it, so skip to step 7 after enabling the Drive, Sheets, Chat and Calendar APIs in that same project (step 2).")
     else:
         lines.append("- OAuth client: not configured.")
     lines.append(f"- Connected Google accounts: {', '.join(accounts) if accounts else 'none'}.")
@@ -116,6 +117,7 @@ def guide(client_label: str | None, project_id: str | None, accounts: list[str],
         "   - https://console.cloud.google.com/apis/library/sheets.googleapis.com?project=PROJECT_ID (Google Sheets API)",
         "   - https://console.cloud.google.com/apis/library/chat.googleapis.com?project=PROJECT_ID (Google Chat API: "
         "reads Chat spaces and Google Meet chats; nothing to configure on its Configuration tab)",
+        "   - https://console.cloud.google.com/apis/library/calendar-json.googleapis.com?project=PROJECT_ID (Google Calendar API)",
         "   - https://console.cloud.google.com/apis/library/gmail.googleapis.com?project=PROJECT_ID (Gmail API: only the "
         "Email extension uses it; enabling it now lets that extension reuse this project without coming back here)",
         "   Google Docs are read through the Drive API; the Docs API is not needed.",

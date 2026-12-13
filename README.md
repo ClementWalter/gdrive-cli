@@ -2,10 +2,12 @@
 
 **Visibility: public.**
 
-Terminal access to Google Drive, Docs, Sheets and Chat using a desktop OAuth
+Terminal access to Google Drive, Docs, Sheets, Chat and Calendar using a desktop OAuth
 token. Search (including raw Drive v3 `q=`, `fullText`, `modifiedTime`, shared
 drives), read docs, download files, rename, extract PDFs, read/write Sheets, and
-read and post to Google Chat spaces, including the chats of Google Meet calls.
+read and post to Google Chat spaces, including the chats of Google Meet calls,
+and manage Google Calendar: agenda, free slots, create, move, delete, answer
+invitations.
 
 The tool is exposed both as a standalone CLI and as a
 [Claude Code](https://claude.com/claude-code) skill (see
@@ -122,6 +124,11 @@ gdrive --account foo drive rename ID "New title" --json
 gdrive --account foo chat spaces --meet --limit 20
 gdrive --account foo chat read 'Weekly Sync' --latest --json
 gdrive --account foo chat send 'Weekly Sync' 'Back in 5' --latest --yes
+
+# Google Calendar: writes are dry runs unless --yes
+gdrive --account foo calendar events --from monday --to +5d --all
+gdrive --account foo calendar free --who someone@example.com --duration 30m
+gdrive --account foo calendar create --title Sync --start 'tomorrow 14:00' --duration 30m --attendee someone@example.com --meet --yes
 ```
 
 ## Credential synchronization
