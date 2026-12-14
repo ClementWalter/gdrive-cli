@@ -79,10 +79,10 @@ Without a terminal (Claude Desktop extension, every name is a tool):
 ```bash
 gdrive google-setup                 # Cloud Console steps for Claude in Chrome, from the current state
 gdrive connect                      # opens Google's sign-in page, returns at once; check with whoami
-gdrive connect --account work --login-hint me@company.com --wait 120
+gdrive connect --account <name> --login-hint me@company.com --wait 120
 gdrive accounts --json              # connected accounts and the default
-gdrive set-default work
-gdrive disconnect --account work --yes
+gdrive set-default <name>
+gdrive disconnect --account <name> --yes
 ```
 
 `connect` takes the OAuth client from `--client-file`, then `GOOGLE_CLIENT_ID` /
@@ -97,7 +97,9 @@ first run copies any existing `~/.config/gdrive/` accounts into that directory.
 
 ### Multi-Account Usage
 
-The `--account` flag goes on the top-level command (before the subcommand):
+Account names differ per machine: list them with `gdrive accounts` before
+passing `--account`, never guess one. The flag goes on the top-level command
+(before the subcommand):
 
 ```bash
 gdrive --account foo docs read --url "https://..."
@@ -116,7 +118,7 @@ An OAuth app left in "Testing" status gets refresh tokens Google expires after
 fine; `token invalid` or not authenticated means re-login in a real terminal:
 
 ```bash
-gdrive auth login --account work --login-hint <email>
+gdrive auth login --account <name> --login-hint <email>
 ```
 
 ### Required OAuth Scopes
