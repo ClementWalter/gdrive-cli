@@ -13,9 +13,9 @@
 # [tool.uv]
 # exclude-newer = "2026-10-27T00:00:00Z"
 # ///
-"""Google Drive gateway CLI — docs, sheets, files, with multi-account support.
+"""Google Drive gateway CLI — docs, sheets, files, chat, calendar, with multi-account support.
 
-Provides authenticated access to Google Drive, Docs, and Sheets via OAuth2.
+Provides authenticated access to Google Drive, Docs, Sheets, Chat and Calendar via OAuth2.
 Supports multiple Google accounts with per-account token storage.
 """
 
@@ -29,6 +29,7 @@ import sys
 import tempfile
 import time
 import warnings
+from datetime import datetime, time as time_cls, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -38,6 +39,7 @@ warnings.filterwarnings("ignore", message="You are using a Python version", cate
 # Entry points may be symlinked into a shared bin directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gdrive_auth_store as auth_store
+import gdrive_calendar as cal
 import gdrive_setup as setup
 
 import click
@@ -66,6 +68,7 @@ SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     *CHAT_SCOPES,
     *CHAT_SEND_SCOPES,
+    *cal.CALENDAR_SCOPES,
 ]
 
 # Set in cli() — when True, never open a browser for OAuth.
@@ -813,7 +816,7 @@ def _export_google_doc(file_id: str, mime_type: str, account: str) -> str:
 )
 @click.pass_context
 def cli(ctx, debug: bool, account: str | None, non_interactive: bool | None) -> None:
-    """Google Drive gateway — docs, sheets, files, multi-account."""
+    """Google Drive gateway — docs, sheets, files, chat, calendar, multi-account."""
     global _NON_INTERACTIVE
     level = logging.DEBUG if debug else logging.WARNING
     logging.basicConfig(level=level, format="%(levelname)s: %(message)s")
@@ -2125,6 +2128,541 @@ def chat_send(ctx, space: str, text: str | None, text_file: Path | None, latest:
         click.echo(json.dumps({"sent": True, "space": found.get("name"), "displayName": found.get("displayName"), **row}, indent=2))
         return
     click.echo(f"Posted to {found.get('displayName') or found['name']}: {row['name']}")
+
+
+# -- Calendar subgroup ------------------------------------------------------
+
+
+def _calendar_service(account: str):
+    """Build an authenticated Google Calendar API v3 client; tokens connected before Calendar lack its scope."""
+    creds = _get_credentials(account)
+    granted = set(getattr(creds, "scopes", None) or [])
+    if isinstance(creds, Credentials) and not set(cal.CALENDAR_SCOPES) <= granted:
+        raise click.ClickException(
+            f"Account '{account}' was connected without Google Calendar access.\n"
+            f"  Connect it again and tick the Google Calendar box: gdrive --account {account} connect"
+        )
+    return build("calendar", "v3", credentials=creds)
+
+
+def _cal_call(request, account: str):
+    """Execute with bounded retries on 429/5xx (the client backs off); errors become one-line CLI errors."""
+    try:
+        return request.execute(num_retries=3)
+    except HttpError as exc:
+        if exc.resp.status == 404:
+            raise click.ClickException(
+                "Google Calendar answered 404: no such event or calendar for this account. Check the id, pass "
+                "--calendar for an event outside your primary calendar, or try another --account "
+                f"({', '.join(_list_accounts())})."
+            ) from exc
+        raise click.ClickException(_friendly_http_error(exc, account, "Google Calendar API")) from exc
+
+
+def _calendar_list(service, account: str) -> list[dict]:
+    entries, token = [], None
+    while True:
+        page = _cal_call(service.calendarList().list(pageToken=token, maxResults=250), account)
+        entries += page.get("items", [])
+        token = page.get("nextPageToken")
+        if not token:
+            return entries
+
+
+def _resolve_calendars(entries: list[dict], refs: tuple[str, ...], every: bool) -> list[dict]:
+    """Calendar entries from ids, `primary`, or part of a calendar's name; --all keeps those shown in the web UI."""
+    if every:
+        return [e for e in entries if e.get("selected") or e.get("primary")]
+    found = []
+    for ref in refs or ("primary",):
+        if ref == "primary":
+            match = [e for e in entries if e.get("primary")]
+        else:
+            match = [e for e in entries if e.get("id") == ref] or [
+                e for e in entries if ref.casefold() in (e.get("summaryOverride") or e.get("summary") or "").casefold()
+            ]
+        if not match and "@" in ref:
+            # A colleague's address: readable when they share it, without being in the list.
+            found.append({"id": ref, "summary": ref})
+            continue
+        if not match:
+            raise click.ClickException(f"No calendar matches '{ref}'. List them with: gdrive calendar calendars")
+        if len(match) > 1:
+            names = "\n".join(f"  {e['id']}\t{e.get('summary')}" for e in match)
+            raise click.ClickException(f"'{ref}' matches several calendars; pass one id:\n{names}")
+        found.append(match[0])
+    return found
+
+
+def _cal_zone(tz_name: str | None, entries: list[dict]):
+    """--tz, else the primary calendar's zone, else the machine's."""
+    name = tz_name or next((e.get("timeZone") for e in entries if e.get("primary")), None)
+    if not name:
+        return datetime.now().astimezone().tzinfo
+    try:
+        return cal.zone(name)
+    except cal.CalendarError as exc:
+        raise click.BadParameter(str(exc), param_hint="--tz") from exc
+
+
+def _parse(fn, *args, hint: str):
+    try:
+        return fn(*args)
+    except cal.CalendarError as exc:
+        raise click.BadParameter(str(exc), param_hint=hint) from exc
+
+
+def _cal_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _window(from_: str, to: str, tz, now: datetime) -> tuple[datetime, datetime]:
+    """A relative --to (`+5d`) counts from --from, so `--from monday --to +5d` is that work week."""
+    start = _parse(cal.parse_when, from_, tz, now, hint="--from")
+    end = _parse(cal.parse_when, to, tz, start if to.strip().startswith(("+", "-")) else now, hint="--to")
+    if end <= start:
+        raise click.BadParameter(f"--to ({cal.rfc3339(end)}) must be after --from ({cal.rfc3339(start)}).", param_hint="--to")
+    return start, end
+
+
+def _list_events(service, account: str, calendar_id: str, time_min: datetime, time_max: datetime,
+                 query: str | None, limit: int, max_pages: int = 40) -> list[dict]:
+    """Single (expanded) events in the window, start order; fails loudly at the page cap."""
+    items, token = [], None
+    for _ in range(max_pages):
+        page = _cal_call(service.events().list(
+            calendarId=calendar_id, timeMin=cal.rfc3339(time_min), timeMax=cal.rfc3339(time_max),
+            singleEvents=True, orderBy="startTime", q=query, maxResults=250, pageToken=token,
+        ), account)
+        items += page.get("items", [])
+        token = page.get("nextPageToken")
+        if not token or (limit and len(items) >= limit):
+            return items
+    raise click.ClickException(f"More than {max_pages * 250} events in the window; narrow --from/--to or add --query.")
+
+
+def _table(headers: list[str], cells: list[list[str]], links: list[str | None] | None = None) -> Table:
+    """Columns as wide as their longest cell, so a piped or narrow terminal wraps instead of cutting to `…`."""
+    table = Table()
+    for i, name in enumerate(headers):
+        table.add_column(name, min_width=max([len(name)] + [len(c[i]) for c in cells]))
+    for row_index, c in enumerate(cells):
+        link = links[row_index] if links else None
+        # The title (column 1) links to the event page.
+        table.add_row(*[f"[link={link}]{v}[/link]" if link and i == 1 else v for i, v in enumerate(c)])
+    return table
+
+
+def _event_table(rows: list[dict], show_calendar: bool) -> Table:
+    headers = ["When", "Title", "Me"] + (["Calendar"] if show_calendar else []) + ["Id"]
+    cells = [[cal.when_text(r), r["title"], r["myResponse"] or ""] + ([r["calendar"]] if show_calendar else []) + [r["id"]]
+             for r in rows]
+    return _table(headers, cells, [r.get("url") for r in rows])
+
+
+def _event_details(row: dict) -> str:
+    out = [cal.line(row, True).split("\t")[0], f"  id: {row['id']}", f"  calendar: {row['calendar']}"]
+    for key in ("status", "myResponse", "organizer", "location", "meet", "url", "recurringEventId"):
+        if row.get(key):
+            out.append(f"  {key}: {row[key]}")
+    if row.get("recurrence"):
+        out.append(f"  recurrence: {'; '.join(row['recurrence'])}")
+    for a in row["attendees"]:
+        tags = ", ".join(t for t in (a["response"], "optional" if a["optional"] else "", "organizer" if a["organizer"] else "") if t)
+        out.append(f"  attendee: {a['email']}" + (f" ({a['name']})" if a["name"] else "") + f" [{tags}]")
+    for f in row["attachments"]:
+        out.append(f"  attachment: {f['title']} {f['url']}")
+    if row.get("description"):
+        out.append("  description:\n    " + row["description"].strip().replace("\n", "\n    "))
+    return "\n".join(out)
+
+
+def _send_updates(notify: bool) -> str:
+    return "all" if notify else "none"
+
+
+def _request_id() -> str:
+    """Idempotency key Google requires for a new Meet conference."""
+    return f"gdrive-{time.time_ns()}"
+
+
+@cli.group(epilog="\b\nExamples:\n  gdrive calendar events\n  gdrive calendar events --from tomorrow --to +1d --all\n  gdrive calendar free --who someone@example.com --duration 30m\n  gdrive calendar create --title 'Sync' --start 'tomorrow 14:00' --duration 30m --attendee someone@example.com --meet --yes")
+def calendar() -> None:
+    """Google Calendar: agenda, event details, free slots, create, update, delete, answer invitations."""
+
+
+@calendar.command("calendars", epilog="\b\nExamples:\n  gdrive calendar calendars\n  gdrive --account work calendar calendars --json")
+@click.option("--limit", type=click.IntRange(0), default=0, show_default=True, help="Keep the first N; 0 for all.")
+@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON")
+@click.option("--pretty", is_flag=True, help="A rich table for a human at a terminal.")
+@click.pass_context
+def calendar_calendars(ctx, limit: int, as_json: bool, pretty: bool) -> None:
+    """List the calendars this account sees: primary first, then by name."""
+    account = ctx.obj["account"]
+    entries = _calendar_list(_calendar_service(account), account)
+    rows = sorted(
+        ({"id": e["id"], "name": e.get("summaryOverride") or e.get("summary"), "primary": bool(e.get("primary")),
+          "access": e.get("accessRole"), "timeZone": e.get("timeZone"), "shown": bool(e.get("selected"))} for e in entries),
+        key=lambda r: (not r["primary"], (r["name"] or "").casefold(), r["id"]),
+    )
+    rows = rows[:limit] if limit else rows
+    if as_json:
+        click.echo(json.dumps(rows, indent=2))
+    elif pretty:
+        cells = [[("* " if r["primary"] else "") + (r["name"] or ""), r["access"] or "", r["timeZone"] or "", r["id"]] for r in rows]
+        console.print(_table(["Name", "Access", "Time zone", "Id"], cells), crop=False)
+    else:
+        for r in rows:
+            click.echo(f"{r['name']}{' (primary)' if r['primary'] else ''}  {r['access']}  {r['timeZone']}\t{r['id']}")
+
+
+@calendar.command("events", epilog="\b\nExamples:\n  gdrive calendar events\n  gdrive calendar events --from today --to +1d\n  gdrive calendar events --from monday --to +5d --all --pretty\n  gdrive calendar events -c Team -q standup --json\n  gdrive calendar events -c someone@example.com --from 2026-12-14 --to 2026-12-15")
+@click.option("-c", "--calendar", "calendars", multiple=True, help="Calendar id, `primary`, part of its name, or a colleague's email; repeatable (default: primary).")
+@click.option("--all", "every", is_flag=True, help="Every calendar shown in the Google Calendar web UI.")
+@click.option("--from", "from_", default="today", show_default=True, help="Window start: today, tomorrow, monday, YYYY-MM-DD, 'YYYY-MM-DD HH:MM', RFC 3339, now, +2d.")
+@click.option("--to", default="+7d", show_default=True, help="Window end, same forms; a relative one counts from --from.")
+@click.option("-q", "--query", default=None, help="Free text Google matches against title, description, location and attendees.")
+@click.option("--hide-declined", is_flag=True, help="Drop events you declined.")
+@click.option("--tz", "tz_name", default=None, help="Zone for naive times (default: the primary calendar's).")
+@click.option("--limit", type=click.IntRange(0), default=100, show_default=True, help="Keep the first N events; 0 for all.")
+@click.option("--json", "as_json", is_flag=True, help="Emit normalized JSON")
+@click.option("--raw", is_flag=True, help="Emit the API's event documents untouched.")
+@click.option("--pretty", is_flag=True, help="A rich table for a human at a terminal.")
+@click.pass_context
+def calendar_events(ctx, calendars, every, from_, to, query, hide_declined, tz_name, limit, as_json, raw, pretty) -> None:
+    """List events in a window, chronologically, recurring events expanded.
+
+    One line per event: when (with the calendar's UTC offset), title, your
+    answer when not accepted, then the event id (and the calendar id when
+    several calendars are listed), tab-separated.
+    """
+    account = ctx.obj["account"]
+    service = _calendar_service(account)
+    entries = _calendar_list(service, account)
+    targets = _resolve_calendars(entries, calendars, every)
+    start, end = _window(from_, to, _cal_zone(tz_name, entries), _cal_now())
+    pairs = []
+    for entry in targets:
+        pairs += [(cal.event_row(e, entry["id"]), e) for e in _list_events(service, account, entry["id"], start, end, query, limit)]
+    pairs.sort(key=lambda p: cal.sort_key(p[0]))
+    if hide_declined:
+        pairs = [p for p in pairs if p[0]["myResponse"] != "declined"]
+    pairs = pairs[:limit] if limit else pairs
+    if raw:
+        click.echo(json.dumps([p[1] for p in pairs], indent=2))
+        return
+    rows = [p[0] for p in pairs]
+    if as_json:
+        click.echo(json.dumps({"from": cal.rfc3339(start), "to": cal.rfc3339(end), "calendars": [t["id"] for t in targets],
+                               "n": len(rows), "events": rows}, indent=2))
+    elif pretty:
+        console.print(_event_table(rows, len(targets) > 1), crop=False)
+    else:
+        if not rows:
+            logger.warning("No events between %s and %s.", cal.rfc3339(start), cal.rfc3339(end))
+        for r in rows:
+            click.echo(cal.line(r, len(targets) > 1))
+
+
+@calendar.command("event", epilog="\b\nExamples:\n  gdrive calendar event EVENT_ID\n  gdrive calendar event EVENT_ID OTHER_ID --json\n  gdrive calendar event 'https://www.google.com/calendar/event?eid=...'\n  gdrive calendar event EVENT_ID -c Team --raw")
+@click.argument("refs", nargs=-1, required=True)
+@click.option("-c", "--calendar", "calendar_ref", default="primary", show_default=True, help="Calendar holding the events (id or part of its name).")
+@click.option("--json", "as_json", is_flag=True, help="Emit normalized JSON (a list)")
+@click.option("--raw", is_flag=True, help="Emit the API's event documents untouched.")
+@click.option("--pretty", is_flag=True, help="A rich table, then the details, for a human at a terminal.")
+@click.pass_context
+def calendar_event(ctx, refs, calendar_ref, as_json, raw, pretty) -> None:
+    """Show events in full: attendees and their answers, Meet link, description, attachments.
+
+    REFS are event ids (as `events` prints them) or Google Calendar event links; several at once.
+    """
+    account = ctx.obj["account"]
+    service = _calendar_service(account)
+    default_calendar = _resolve_calendars(_calendar_list(service, account), (calendar_ref,), False)[0]["id"]
+    rows, raws = [], []
+    for ref in refs:
+        event_id, from_link = _parse(cal.event_ref, ref, hint="REFS")
+        calendar_id = from_link or default_calendar
+        event = _cal_call(service.events().get(calendarId=calendar_id, eventId=event_id), account)
+        raws.append(event)
+        rows.append(cal.event_row(event, calendar_id))
+    if raw:
+        click.echo(json.dumps(raws, indent=2))
+    elif as_json:
+        click.echo(json.dumps(rows, indent=2))
+    elif pretty:
+        console.print(_event_table(rows, True), crop=False)
+        for r in rows:
+            console.print(_event_details(r), markup=False, highlight=False)
+    else:
+        click.echo("\n\n".join(_event_details(r) for r in rows))
+
+
+def _write_target(ctx, calendar_ref: str, tz_name: str | None):
+    """(account, service, calendar id, zone) for a write; naive times read in that calendar's zone."""
+    account = ctx.obj["account"]
+    service = _calendar_service(account)
+    entries = _calendar_list(service, account)
+    entry = _resolve_calendars(entries, (calendar_ref,), False)[0]
+    return account, service, entry["id"], _cal_zone(tz_name or entry.get("timeZone"), entries)
+
+
+def _times(start_text: str, end_text: str | None, duration: str | None, all_day: bool, tz, now: datetime,
+           default: timedelta | None):
+    """(start, end) from the flags; all-day takes days, --end being the last day (inclusive)."""
+    if all_day:
+        start = _parse(cal.parse_date, start_text, tz, now, hint="--start")
+        last = _parse(cal.parse_date, end_text, tz, now, hint="--end") if end_text else start
+        if last < start:
+            raise click.BadParameter("--end is before --start.", param_hint="--end")
+        return start, last + timedelta(days=1)
+    start = _parse(cal.parse_when, start_text, tz, now, hint="--start")
+    if end_text:
+        end = _parse(cal.parse_when, end_text, tz, start if end_text.strip().startswith(("+", "-")) else now, hint="--end")
+    else:
+        end = start + (_parse(cal.parse_duration, duration, hint="--duration") if duration else default)
+    if end <= start:
+        raise click.BadParameter("The event must end after it starts.", param_hint="--end")
+    return start, end
+
+
+def _dry_run(as_json: bool, action: str, calendar_id: str, request: dict) -> None:
+    if as_json:
+        click.echo(json.dumps({"done": False, "action": action, "calendar": calendar_id, "request": request}, indent=2))
+    else:
+        click.echo(f"Would {action} on {calendar_id}:\n{json.dumps(request, indent=2)}\nRe-run with --yes.")
+
+
+def _done(as_json: bool, action: str, calendar_id: str, row: dict) -> None:
+    if as_json:
+        click.echo(json.dumps({"done": True, "action": action, "calendar": calendar_id, "event": row}, indent=2))
+        return
+    click.echo("\n".join([f"{action.capitalize()}: {cal.line(row, True)}"] + [v for v in (row.get("meet"), row.get("url")) if v]))
+
+
+@calendar.command("create", epilog="\b\nExamples:\n  gdrive calendar create --title Sync --start 'tomorrow 14:00' --duration 30m\n  gdrive calendar create --title '1:1' --start '2026-12-15 10:00' --end '2026-12-15 10:45' --attendee someone@example.com --meet --yes\n  gdrive calendar create --title Off --start 2026-12-24 --end 2026-12-26 --all-day --yes --json\n  gdrive calendar create --title Weekly --start 'monday 09:30' --duration 15m --repeat 'RRULE:FREQ=WEEKLY;COUNT=10' --yes")
+@click.option("--title", required=True, help="Event title.")
+@click.option("--start", "start_text", required=True, help="Start: 'YYYY-MM-DD HH:MM', 'tomorrow 14:00', RFC 3339; a day with --all-day.")
+@click.option("--end", "end_text", default=None, help="End, same forms; with --all-day the last day (inclusive).")
+@click.option("--duration", default=None, help="Instead of --end: 30m, 1h, 1h30m (default 30m).")
+@click.option("--all-day", is_flag=True, help="An all-day event: --start/--end are days.")
+@click.option("--attendee", "attendees", multiple=True, help="Guest email; repeatable.")
+@click.option("--description", default=None, help="Event description.")
+@click.option("--description-file", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Read the description from this file.")
+@click.option("--location", default=None, help="Location text.")
+@click.option("--meet", is_flag=True, help="Add a Google Meet link.")
+@click.option("--repeat", "recurrence", multiple=True, help="RFC 5545 line, e.g. 'RRULE:FREQ=WEEKLY;COUNT=10'; repeatable.")
+@click.option("-c", "--calendar", "calendar_ref", default="primary", show_default=True, help="Calendar to create it in.")
+@click.option("--tz", "tz_name", default=None, help="Zone for naive times (default: the calendar's).")
+@click.option("--notify/--no-notify", default=True, show_default=True, help="Email the guests.")
+@click.option("--yes", is_flag=True, help="Create it; without it, only show the request.")
+@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON")
+@click.pass_context
+def calendar_create(ctx, title, start_text, end_text, duration, all_day, attendees, description, description_file,
+                    location, meet, recurrence, calendar_ref, tz_name, notify, yes, as_json) -> None:
+    """Create an event (dry run unless --yes)."""
+    if end_text and duration:
+        raise click.UsageError("Give --end or --duration, not both.")
+    if description_file:
+        description = description_file.read_text()
+    account, service, calendar_id, tz = _write_target(ctx, calendar_ref, tz_name)
+    start, end = _times(start_text, end_text, duration, all_day, tz, _cal_now(), timedelta(minutes=30))
+    body = cal.build_event(title=title, start=start, end=end, tz_name=getattr(tz, "key", None), attendees=list(attendees),
+                           description=description, location=location, meet=meet, request_id=_request_id(),
+                           recurrence=list(recurrence))
+    if not yes:
+        _dry_run(as_json, "create", calendar_id, body)
+        return
+    event = _cal_call(service.events().insert(calendarId=calendar_id, body=body, conferenceDataVersion=1 if meet else 0,
+                                              sendUpdates=_send_updates(notify)), account)
+    _done(as_json, "created", calendar_id, cal.event_row(event, calendar_id))
+
+
+@calendar.command("update", epilog="\b\nExamples:\n  gdrive calendar update EVENT_ID --start 'tomorrow 15:00'\n  gdrive calendar update EVENT_ID --title 'Sync (moved)' --start '2026-12-15 16:00' --duration 45m --yes\n  gdrive calendar update EVENT_ID --add-attendee someone@example.com --meet --yes --json")
+@click.argument("ref")
+@click.option("--title", default=None, help="New title.")
+@click.option("--start", "start_text", default=None, help="New start; without --end/--duration the event keeps its length.")
+@click.option("--end", "end_text", default=None, help="New end.")
+@click.option("--duration", default=None, help="New length from the (new) start: 30m, 1h.")
+@click.option("--all-day", is_flag=True, help="--start/--end are days (inclusive last day).")
+@click.option("--description", default=None, help="Replace the description.")
+@click.option("--location", default=None, help="Replace the location.")
+@click.option("--add-attendee", "add", multiple=True, help="Invite this email; repeatable.")
+@click.option("--remove-attendee", "remove", multiple=True, help="Uninvite this email; repeatable.")
+@click.option("--meet", is_flag=True, help="Add a Google Meet link.")
+@click.option("-c", "--calendar", "calendar_ref", default="primary", show_default=True, help="Calendar holding the event.")
+@click.option("--tz", "tz_name", default=None, help="Zone for naive times (default: the calendar's).")
+@click.option("--notify/--no-notify", default=True, show_default=True, help="Email the guests about the change.")
+@click.option("--yes", is_flag=True, help="Apply it; without it, only show the change.")
+@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON")
+@click.pass_context
+def calendar_update(ctx, ref, title, start_text, end_text, duration, all_day, description, location, add, remove, meet,
+                    calendar_ref, tz_name, notify, yes, as_json) -> None:
+    """Change only the fields given on an event (dry run unless --yes).
+
+    REF is an event id or link. A recurring event's instance id changes that
+    occurrence; its series id (recurringEventId) changes every occurrence.
+    """
+    if end_text and duration:
+        raise click.UsageError("Give --end or --duration, not both.")
+    account, service, calendar_id, tz = _write_target(ctx, calendar_ref, tz_name)
+    event_id, from_link = _parse(cal.event_ref, ref, hint="REF")
+    calendar_id = from_link or calendar_id
+    current = _cal_call(service.events().get(calendarId=calendar_id, eventId=event_id), account)
+    old = cal.event_row(current, calendar_id)
+    start = end = None
+    if start_text or end_text or duration:
+        if old["allDay"] or all_day:
+            start, end = _times(start_text or old["start"], end_text, duration, True, tz, _cal_now(), None)
+        else:
+            old_start = datetime.fromisoformat(old["start"].replace("Z", "+00:00"))
+            length = datetime.fromisoformat(old["end"].replace("Z", "+00:00")) - old_start
+            start, end = _times(start_text or old["start"], end_text, duration, False, tz, _cal_now(), length)
+    body = cal.build_event(title=title, start=start, end=end, tz_name=getattr(tz, "key", None) if start else None,
+                           description=description, location=location, meet=meet, request_id=_request_id())
+    if add or remove:
+        body["attendees"] = _parse(cal.merge_attendees, current.get("attendees", []), list(add), list(remove), hint="--remove-attendee")
+    if not body:
+        raise click.UsageError("Nothing to change: pass --title, --start, --end, --duration, --description, --location, "
+                               "--add-attendee, --remove-attendee or --meet.")
+    if not yes:
+        _dry_run(as_json, f"update '{old['title']}' ({event_id})", calendar_id, body)
+        return
+    event = _cal_call(service.events().patch(calendarId=calendar_id, eventId=event_id, body=body,
+                                             conferenceDataVersion=1 if meet else 0, sendUpdates=_send_updates(notify)), account)
+    _done(as_json, "updated", calendar_id, cal.event_row(event, calendar_id))
+
+
+@calendar.command("delete", epilog="\b\nExamples:\n  gdrive calendar delete EVENT_ID\n  gdrive calendar delete EVENT_ID OTHER_ID --yes --json\n  gdrive calendar delete EVENT_ID --no-notify --yes")
+@click.argument("refs", nargs=-1, required=True)
+@click.option("-c", "--calendar", "calendar_ref", default="primary", show_default=True, help="Calendar holding the events.")
+@click.option("--notify/--no-notify", default=True, show_default=True, help="Email the guests a cancellation.")
+@click.option("--yes", is_flag=True, help="Delete; without it, only list what would go.")
+@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON")
+@click.pass_context
+def calendar_delete(ctx, refs, calendar_ref, notify, yes, as_json) -> None:
+    """Delete events (dry run unless --yes); an already deleted one is reported, not an error."""
+    account, service, default_calendar, _ = _write_target(ctx, calendar_ref, None)
+    results = []
+    for ref in refs:
+        event_id, from_link = _parse(cal.event_ref, ref, hint="REFS")
+        calendar_id = from_link or default_calendar
+        row = cal.event_row(_cal_call(service.events().get(calendarId=calendar_id, eventId=event_id), account), calendar_id)
+        if row["status"] == "cancelled":
+            result = "already deleted"
+        elif yes:
+            _cal_call(service.events().delete(calendarId=calendar_id, eventId=event_id, sendUpdates=_send_updates(notify)), account)
+            result = "deleted"
+        else:
+            result = "would delete"
+        results.append({"id": event_id, "calendar": calendar_id, "title": row["title"], "start": row["start"], "result": result})
+    if as_json:
+        click.echo(json.dumps(results, indent=2))
+        return
+    for r in results:
+        click.echo(f"{r['result']}: {r['start']} {r['title']}\t{r['id']}")
+    if not yes:
+        click.echo("Re-run with --yes.")
+
+
+@calendar.command("respond", epilog="\b\nExamples:\n  gdrive calendar respond EVENT_ID accept\n  gdrive calendar respond EVENT_ID decline --yes\n  gdrive calendar respond EVENT_ID OTHER_ID tentative --no-notify --yes --json")
+@click.argument("args", nargs=-1, required=True, metavar="REF... ANSWER")
+@click.option("-c", "--calendar", "calendar_ref", default="primary", show_default=True, help="Calendar holding the events.")
+@click.option("--notify/--no-notify", default=True, show_default=True, help="Email the organizer your answer.")
+@click.option("--yes", is_flag=True, help="Send the answer; without it, only show it.")
+@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON")
+@click.pass_context
+def calendar_respond(ctx, args, calendar_ref, notify, yes, as_json) -> None:
+    """Answer invitations with accept, decline or tentative (dry run unless --yes)."""
+    *refs, answer = args
+    response = cal.RESPONSES.get(answer.lower())
+    if not refs or not response:
+        raise click.UsageError("Usage: gdrive calendar respond EVENT_ID [EVENT_ID...] accept|decline|tentative [--yes]")
+    account, service, default_calendar, _ = _write_target(ctx, calendar_ref, None)
+    results = []
+    for ref in refs:
+        event_id, from_link = _parse(cal.event_ref, ref, hint="REF")
+        calendar_id = from_link or default_calendar
+        event = _cal_call(service.events().get(calendarId=calendar_id, eventId=event_id), account)
+        attendees = _parse(cal.set_my_response, event.get("attendees", []), response, hint="REF")
+        before = cal.event_row(event, calendar_id)["myResponse"]
+        if before == response:
+            result = f"already {response}"
+        elif yes:
+            _cal_call(service.events().patch(calendarId=calendar_id, eventId=event_id, body={"attendees": attendees},
+                                             sendUpdates=_send_updates(notify)), account)
+            result = response
+        else:
+            result = f"would answer {response}"
+        row = cal.event_row(event, calendar_id)
+        results.append({"id": event_id, "calendar": calendar_id, "title": row["title"], "start": row["start"], "result": result})
+    if as_json:
+        click.echo(json.dumps(results, indent=2))
+        return
+    for r in results:
+        click.echo(f"{r['result']}: {r['start']} {r['title']}\t{r['id']}")
+    if not yes:
+        click.echo("Re-run with --yes.")
+
+
+@calendar.command("free", epilog="\b\nExamples:\n  gdrive calendar free\n  gdrive calendar free --who someone@example.com --who other@example.com --duration 45m --from tomorrow --to +3d\n  gdrive calendar free --day-start 08:30 --day-end 19:00 --json\n  gdrive calendar free --busy --who someone@example.com")
+@click.option("--who", multiple=True, help="Email (or calendar id) whose busy time counts; repeatable. You are always included.")
+@click.option("--from", "from_", default="now", show_default=True, help="Window start (same forms as `events`).")
+@click.option("--to", default="+5d", show_default=True, help="Window end; a relative one counts from --from.")
+@click.option("--duration", default="30m", show_default=True, help="Shortest slot worth listing.")
+@click.option("--day-start", default="09:00", show_default=True, help="Working day start, in --tz.")
+@click.option("--day-end", default="18:00", show_default=True, help="Working day end, in --tz.")
+@click.option("--weekends", is_flag=True, help="Also look on Saturday and Sunday.")
+@click.option("--busy", "show_busy", is_flag=True, help="Print each person's busy intervals instead of the free slots.")
+@click.option("--tz", "tz_name", default=None, help="Zone of the working hours (default: the primary calendar's).")
+@click.option("--limit", type=click.IntRange(0), default=20, show_default=True, help="Keep the first N rows; 0 for all.")
+@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON")
+@click.option("--pretty", is_flag=True, help="A rich table for a human at a terminal.")
+@click.pass_context
+def calendar_free(ctx, who, from_, to, duration, day_start, day_end, weekends, show_busy, tz_name, limit, as_json, pretty) -> None:
+    """Find common free slots in working hours from Google's free/busy for you and --who.
+
+    Fails when a --who calendar is unreadable (outside your organization and
+    not shared with you): its time would otherwise look free.
+    """
+    account = ctx.obj["account"]
+    service = _calendar_service(account)
+    tz = _cal_zone(tz_name, _calendar_list(service, account))
+    start, end = _window(from_, to, tz, _cal_now())
+    minimum = _parse(cal.parse_duration, duration, hint="--duration")
+    try:
+        hours = (time_cls.fromisoformat(day_start.zfill(5)), time_cls.fromisoformat(day_end.zfill(5)))
+    except ValueError as exc:
+        raise click.BadParameter("Use HH:MM, e.g. --day-start 09:00 --day-end 18:00.") from exc
+    ids = ["primary"] + [w for w in who if w != "primary"]
+    answer = _cal_call(service.freebusy().query(body={
+        "timeMin": cal.rfc3339(start), "timeMax": cal.rfc3339(end), "items": [{"id": i} for i in ids],
+    }), account)
+    calendars = answer.get("calendars", {})
+    errors = {i: [e.get("reason") for e in c["errors"]] for i, c in calendars.items() if c.get("errors")}
+    if errors:
+        detail = "; ".join(f"{i}: {', '.join(r)}" for i, r in sorted(errors.items()))
+        raise click.ClickException(f"Cannot read the free/busy of {detail}. Drop that --who or ask them to share their calendar.")
+    busy = {i: [(cal.instant(b["start"]), cal.instant(b["end"])) for b in c.get("busy", [])] for i, c in calendars.items()}
+    if show_busy:
+        rows = [{"who": i, "start": cal.rfc3339(s.astimezone(tz)), "end": cal.rfc3339(e.astimezone(tz))}
+                for i in sorted(busy) for s, e in busy[i]]
+    else:
+        slots = cal.free_slots([b for spans in busy.values() for b in spans], start, end, tz, *hours, minimum, weekends)
+        rows = [{"start": cal.rfc3339(s.astimezone(tz)), "end": cal.rfc3339(e.astimezone(tz)),
+                 "minutes": int((e - s).total_seconds() // 60)} for s, e in slots]
+    rows = rows[:limit] if limit else rows
+    if as_json:
+        click.echo(json.dumps({"from": cal.rfc3339(start), "to": cal.rfc3339(end), "who": sorted(busy),
+                               "busy" if show_busy else "free": rows}, indent=2))
+    elif pretty:
+        keys = ["who", "start", "end"] if show_busy else ["start", "end", "minutes"]
+        console.print(_table(keys, [[str(r[k]) for k in keys] for r in rows]), crop=False)
+    else:
+        if not rows:
+            logger.warning("No %s in the window.", "busy time" if show_busy else f"free slot of {duration}")
+        for r in rows:
+            click.echo(f"{r['start']} -> {r['end']}\t{r['who']}" if show_busy else f"{r['start']} -> {r['end']}  ({r['minutes']} min)")
 
 
 # -- Pipeline subgroup ------------------------------------------------------
