@@ -339,6 +339,18 @@ def test_events_read_every_page(run):
     assert json.loads(run("events", "--json").output)["n"] == 4
 
 
+def test_agenda_is_an_alias_of_events(run):
+    assert json.loads(run("agenda", "--json").output) == json.loads(run("events", "--json").output)
+
+
+def test_agenda_takes_the_events_options(run):
+    assert json.loads(run("agenda", "--from", "monday", "--to", "+1d", "--json").output)["from"] == "2026-12-14T00:00:00+01:00"
+
+
+def test_agenda_is_hidden_from_calendar_help(run):
+    assert "agenda " not in run("--help").output
+
+
 def test_events_all_merges_shown_calendars_chronologically(run):
     events = json.loads(run("events", "--all", "--json").output)["events"]
     assert [e["id"] for e in events] == ["t1", "e1", "inv1", "e3", "e4"]
