@@ -19,6 +19,7 @@ Provides authenticated access to Google Drive, Docs, Sheets, Chat and Calendar v
 Supports multiple Google accounts with per-account token storage.
 """
 
+import copy
 import json
 import logging
 import os
@@ -2362,6 +2363,12 @@ def calendar_events(ctx, calendars, every, from_, to, query, hide_declined, tz_n
             logger.warning("No events between %s and %s.", cal.rfc3339(start), cal.rfc3339(end))
         for r in rows:
             click.echo(cal.line(r, len(targets) > 1))
+
+
+# `agenda` is the name agents guess for `events`; hidden so help and tool lists show one command.
+calendar_agenda = copy.copy(calendar_events)
+calendar_agenda.hidden = True
+calendar.add_command(calendar_agenda, "agenda")
 
 
 @calendar.command("event", epilog="\b\nExamples:\n  gdrive calendar event EVENT_ID\n  gdrive calendar event EVENT_ID OTHER_ID --json\n  gdrive calendar event 'https://www.google.com/calendar/event?eid=...'\n  gdrive calendar event EVENT_ID -c Team --raw")
