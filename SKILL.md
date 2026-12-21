@@ -97,9 +97,23 @@ first run copies any existing `~/.config/gdrive/` accounts into that directory.
 
 ### Multi-Account Usage
 
-Account names differ per machine: list them with `gdrive accounts` before
-passing `--account`, never guess one. The flag goes on the top-level command
-(before the subcommand):
+Account names differ per machine and are not the identity they hold: `work` or
+a company name may not exist, and `default` is often a personal account. Choose
+the account in two separate steps, never in one shell command:
+
+1. Run `gdrive accounts --json` on its own and read the result. Run
+   `gdrive --account <name> whoami` on a candidate when its name does not say
+   which Google identity it holds.
+2. Only then run the real command with `--account` set to a name from that
+   list: the account of the organization that owns the file. A work doc, a
+   URL shared in a work channel, or a task run from a work repo needs the work
+   account, not `default`.
+
+`File not found`, `403 PERMISSION_DENIED` or `is not connected` on one account
+means the wrong account, not a missing file: retry once on the other listed
+account before concluding anything.
+
+The flag goes on the top-level command (before the subcommand):
 
 ```bash
 gdrive --account foo docs read --url "https://..."
