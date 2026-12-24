@@ -13,7 +13,7 @@
 # [tool.uv]
 # exclude-newer = "2026-10-27T00:00:00Z"
 # ///
-"""Google Drive gateway CLI — docs, sheets, files, chat, calendar, with multi-account support.
+"""Google Drive gateway CLI — docs, sheets, files, chat, calendar, photos, with multi-account support.
 
 Provides authenticated access to Google Drive, Docs, Sheets, Chat and Calendar via OAuth2.
 Supports multiple Google accounts with per-account token storage.
@@ -30,6 +30,7 @@ import sys
 import tempfile
 import time
 import warnings
+import webbrowser
 from datetime import datetime, time as time_cls, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -41,10 +42,12 @@ warnings.filterwarnings("ignore", message="You are using a Python version", cate
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gdrive_auth_store as auth_store
 import gdrive_calendar as cal
+import gdrive_photos as photos_api
 import gdrive_setup as setup
 
 import click
-from google.auth.transport.requests import Request
+from google.auth.exceptions import GoogleAuthError
+from google.auth.transport.requests import AuthorizedSession, Request
 from google.oauth2.credentials import Credentials
 from google.oauth2 import service_account as sa_module
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -166,6 +169,11 @@ def _token_path(account: str) -> Path:
     if not account or account in (".", "..") or "/" in account or "\\" in account:
         raise click.ClickException("Invalid account name")
     return CONFIG_DIR / "accounts" / account / "token.json"
+
+
+def _photos_token_path(account: str) -> Path:
+    """The Photos token lives apart: its one scope never widens nor breaks the Drive token."""
+    return _token_path(account).with_name("photos_token.json")
 
 
 def _list_accounts() -> list[str]:
@@ -1046,19 +1054,24 @@ def google_setup() -> None:
     click.echo(setup.guide(label, project, _list_accounts(), _email_client_secret(account)), nl=False)
 
 
-def _connect_state(account: str) -> Path:
-    return _token_path(account).parent / "connect.json"
+def _connect_state(account: str, photos: bool = False) -> Path:
+    return _token_path(account).with_name("photos_connect.json" if photos else "connect.json")
 
 
-def _connect_helper(account: str, client_file: str, login_hint: str | None) -> None:
+def _connect_helper(account: str, client_file: str, login_hint: str | None, photos: bool = False) -> None:
     """Serve the consent redirect, then store the token; progress goes to the state file."""
-    state = _connect_state(account)
+    state = _connect_state(account, photos)
 
     def report(status: str, **fields) -> None:
         auth_store.write_private(state, {"status": status, "account": account, **fields})
 
     try:
-        creds = setup.consent(setup.read_client_file(Path(client_file)), SCOPES, report, login_hint=login_hint)
+        creds = setup.consent(setup.read_client_file(Path(client_file)), photos_api.PHOTOS_SCOPES if photos else SCOPES,
+                              report, login_hint=login_hint)
+        if photos:
+            auth_store.save(_photos_token_path(account), json.loads(creds.to_json()), "gdrive-photos", account)
+            report("connected")
+            return
         _save_token(creds, account)
         # The first account connected becomes the one tools use without --account.
         if _get_default_account() not in _list_accounts():
@@ -1075,16 +1088,17 @@ def _connect_helper(account: str, client_file: str, login_hint: str | None) -> N
         report("error", error=message)
 
 
-@cli.command("connect", epilog="\b\nExamples:\n  gdrive connect\n  gdrive connect --account work --login-hint me@company.com\n  gdrive connect --client-file ~/Downloads/client_secret_123.apps.googleusercontent.com.json --wait 120")
+@cli.command("connect", epilog="\b\nExamples:\n  gdrive connect\n  gdrive connect --account work --login-hint me@company.com\n  gdrive connect --photos --wait 120\n  gdrive connect --client-file ~/Downloads/client_secret_123.apps.googleusercontent.com.json --wait 120")
 @click.option("--account", "account_name", default=None, help="Account slot to connect (default: the current account).")
 @click.option("--login-hint", default=None, help="Google address to pre-select on the sign-in page.")
 @click.option("--client-file", default=None, help="Path to the OAuth client JSON from Google's Download JSON (default: extension settings, the stored client, else the newest client_secret_*.json in ~/Downloads).")
 @click.option("--wait", "wait_seconds", type=click.IntRange(0, setup.CONSENT_SECONDS), default=0, show_default=True, help="Seconds to wait for the user to finish signing in; 0 returns as soon as the page is open.")
 @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
+@click.option("--photos", is_flag=True, help="Give access to picked Google Photos instead: a sign-in and token of its own.")
 @click.option("--helper", is_flag=True, hidden=True, help="Serve the sign-in redirect in this process.")
 @click.pass_context
 def connect(ctx, account_name: str | None, login_hint: str | None, client_file: str | None,
-            wait_seconds: int, as_json: bool, helper: bool) -> None:
+            wait_seconds: int, as_json: bool, photos: bool, helper: bool) -> None:
     """Connect a Google account: opens Google's sign-in page in the browser; no terminal needed.
 
     The user picks the account and ticks every access box; the token is then
@@ -1094,17 +1108,17 @@ def connect(ctx, account_name: str | None, login_hint: str | None, client_file: 
     """
     account = account_name or ctx.obj["account"]
     if helper:
-        _connect_helper(account, client_file, login_hint)
+        _connect_helper(account, client_file, login_hint, photos)
         return
     try:
         client, label, stored = _resolve_client(account, client_file, downloads=True)
     except setup.SetupError as exc:
         raise click.ClickException(str(exc)) from exc
     stored = stored or _store_client(client)
-    state = _connect_state(account)
+    state = _connect_state(account, photos)
     state.unlink(missing_ok=True)
     command = [sys.executable, str(Path(__file__).resolve()), "--account", account, "connect", "--helper",
-               "--client-file", str(stored)] + (["--login-hint", login_hint] if login_hint else [])
+               "--client-file", str(stored)] + (["--login-hint", login_hint] if login_hint else []) + (["--photos"] if photos else [])
     # Detached so the redirect listener outlives this command, which an MCP client waits on.
     subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
@@ -1129,7 +1143,8 @@ def connect(ctx, account_name: str | None, login_hint: str | None, client_file: 
         click.echo(
             f"A Google sign-in page opened in the browser ({result['url']}). The user picks their Google account, "
             "clicks Advanced → Go to ... (unsafe) if Google warns the app is unverified, ticks every access box and "
-            "clicks Continue. Then check with `whoami`."
+            "clicks Continue. Then "
+            + ("pick photos with `photos pick`." if photos else "check with `whoami`.")
         )
 
 
@@ -1145,6 +1160,11 @@ def disconnect(ctx, account_name: str | None, yes: bool) -> None:
         return
     ctx.obj["account"] = account
     ctx.invoke(auth_logout)
+    token = _photos_token_path(account)
+    if token.exists():
+        auth_store.write_private(auth_store.marker(token, ".signed-out"), {"signed_out": True})
+        auth_store.marker(token, ".pending").unlink(missing_ok=True)
+        token.unlink()
 
 
 # -- Docs subgroup ----------------------------------------------------------
@@ -2129,6 +2149,99 @@ def chat_send(ctx, space: str, text: str | None, text_file: Path | None, latest:
         click.echo(json.dumps({"sent": True, "space": found.get("name"), "displayName": found.get("displayName"), **row}, indent=2))
         return
     click.echo(f"Posted to {found.get('displayName') or found['name']}: {row['name']}")
+
+
+# -- Photos subgroup --------------------------------------------------------
+
+
+def _photos_http(account: str) -> AuthorizedSession:
+    """An authorized HTTP session over the Photos token of this account."""
+    token = _photos_token_path(account)
+    fix = f"Connect Google Photos with: gdrive --account {account} connect --photos"
+    if not auth_store.restore(token, "gdrive-photos", account):
+        raise click.ClickException(f"Account '{account}' has no Google Photos access.\n  {fix}")
+    creds = Credentials.from_authorized_user_file(str(token))
+    if not creds.valid:
+        try:
+            creds.refresh(Request())
+        except GoogleAuthError as exc:
+            raise click.ClickException(f"The Google Photos sign-in of '{account}' has expired.\n  {fix}") from exc
+        auth_store.save(token, json.loads(creds.to_json()), "gdrive-photos", account)
+    return AuthorizedSession(creds)
+
+
+def _photos_fetch(http, ident: str, folder: str, wait_seconds: int, size: int | None, as_json: bool) -> None:
+    """Wait for the picking to end, save every item, then drop the session when nothing is missing."""
+    if not photos_api.wait(http, ident, wait_seconds):
+        raise click.ClickException(
+            "The picking is not finished: in Google Photos, choose the photos and press Done.\n"
+            f"  Then: gdrive photos download {ident} -o '{folder}' --wait 300"
+        )
+    rows = photos_api.download(http, photos_api.items(http, ident), Path(folder).expanduser(), size)
+    failed = [row for row in rows if row["status"] == "failed"]
+    if not failed:
+        photos_api.forget(http, ident)
+    if as_json:
+        click.echo(json.dumps({"session": ident, "n": len(rows), "failed": len(failed), "files": rows}, indent=2))
+    else:
+        for row in rows:
+            click.echo(f"{row['status']}\t{row['path']}" + (f"\t{row['error']}" if row["status"] == "failed" else ""))
+    if failed:
+        raise click.ClickException(f"{len(failed)} of {len(rows)} not saved. Try again with: gdrive photos download {ident} -o '{folder}'")
+
+
+@cli.group(epilog="\b\nExamples:\n  gdrive connect --photos\n  gdrive photos pick -o ~/Pictures/trip")
+def photos() -> None:
+    """Google Photos: the user picks photos in Google's own page, then they are saved here."""
+
+
+_photos_size = click.option("--size", type=click.IntRange(64, 16383), default=None, help="Longest side in pixels, as JPEG (default: the original file). Videos are not resized.")
+
+
+@photos.command("pick", epilog="\b\nExamples:\n  gdrive photos pick -o ~/Pictures/trip\n  gdrive photos pick --no-open --json\n  gdrive photos pick -o out --max 30 --size 2048")
+@click.option("-o", "--output", "folder", default=None, help="Folder to save into; waits until the user has picked. Without it, only the link and the session id are given.")
+@click.option("--max", "limit", type=click.IntRange(1, photos_api.MAX_ITEMS), default=photos_api.MAX_ITEMS, show_default=True, help="Most items the user may pick.")
+@click.option("--wait", "wait_seconds", type=click.IntRange(0, 3600), default=600, show_default=True, help="With -o: seconds to wait for the user.")
+@_photos_size
+@click.option("--no-open", is_flag=True, help="Do not open the link in this computer's browser.")
+@click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
+@click.pass_context
+def photos_pick(ctx, folder, limit, wait_seconds, size, no_open, as_json) -> None:
+    """Open Google Photos so that the user picks photos (search by name or face works there).
+
+    The link also works on a phone signed in to the same Google account. Only
+    the picked items become readable; fetch them with `photos download`.
+    """
+    try:
+        http = _photos_http(ctx.obj["account"])
+        picking = photos_api.create(http, limit)
+        ident, link = picking["id"], picking["pickerUri"]
+        if not no_open:
+            webbrowser.open(link)
+        if folder:
+            click.echo(f"Pick the photos and press Done: {link}", err=True)
+            _photos_fetch(http, ident, folder, wait_seconds, size, as_json)
+        elif as_json:
+            click.echo(json.dumps({"session": ident, "pickerUri": link, "expireTime": picking.get("expireTime")}, indent=2))
+        else:
+            click.echo(f"{link}\nThen: gdrive photos download {ident} -o FOLDER --wait 300")
+    except photos_api.PhotosError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@photos.command("download", epilog="\b\nExamples:\n  gdrive photos download SESSION_ID -o ~/Pictures/trip\n  gdrive photos download SESSION_ID -o out --wait 300 --json")
+@click.argument("session_id")
+@click.option("-o", "--output", "folder", required=True, help="Folder to save into; files already there are kept.")
+@click.option("--wait", "wait_seconds", type=click.IntRange(0, 3600), default=0, show_default=True, help="Seconds to wait for the user to finish picking.")
+@_photos_size
+@click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
+@click.pass_context
+def photos_download(ctx, session_id, folder, wait_seconds, size, as_json) -> None:
+    """Save the photos and videos picked in a session (from `photos pick`)."""
+    try:
+        _photos_fetch(_photos_http(ctx.obj["account"]), session_id, folder, wait_seconds, size, as_json)
+    except photos_api.PhotosError as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 # -- Calendar subgroup ------------------------------------------------------

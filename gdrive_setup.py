@@ -30,7 +30,10 @@ SCOPE_LABELS = {
     "https://www.googleapis.com/auth/chat.messages.readonly": "See messages as well as their reactions and message content in Google Chat",
     "https://www.googleapis.com/auth/chat.messages.create": "Compose and send messages in Google Chat",
     "https://www.googleapis.com/auth/calendar": "See, edit, share, and permanently delete all the calendars you can access using Google Calendar",
+    "https://www.googleapis.com/auth/photospicker.mediaitems.readonly": "See the photos and videos you select in Google Photos",
 }
+# Asked by `connect --photos` alone, on its own page.
+PHOTOS_SCOPE = "https://www.googleapis.com/auth/photospicker.mediaitems.readonly"
 
 
 class SetupError(Exception):
@@ -120,6 +123,8 @@ def guide(client_label: str | None, project_id: str | None, accounts: list[str],
         "   - https://console.cloud.google.com/apis/library/calendar-json.googleapis.com?project=PROJECT_ID (Google Calendar API)",
         "   - https://console.cloud.google.com/apis/library/gmail.googleapis.com?project=PROJECT_ID (Gmail API: only the "
         "Email extension uses it; enabling it now lets that extension reuse this project without coming back here)",
+        "   - https://console.cloud.google.com/apis/library/photospicker.googleapis.com?project=PROJECT_ID (Google Photos "
+        "Picker API: only for `photos`, which has its own sign-in)",
         "   Google Docs are read through the Drive API; the Docs API is not needed.",
         "3. Configure the consent screen: open https://console.cloud.google.com/auth/overview?project=PROJECT_ID "
         "(menu ☰ → **Google Auth Platform**). It says \"Google Auth Platform not configured yet\": click **Get started**.",
@@ -149,13 +154,15 @@ def guide(client_label: str | None, project_id: str | None, accounts: list[str],
         "   - choose the account;",
         "   - on \"Google hasn't verified this app\" (only in production): **Advanced** → **Go to Claude Google access (unsafe)**;",
         "   - on the access page, tick every box: "
-        + "; ".join(f"\"{label}\"" for label in SCOPE_LABELS.values()) + ". Click **Continue**.",
-        "   The page then says Google Drive is connected. Call `whoami` to confirm; `connect` with `wait` set "
+        + "; ".join(f"\"{label}\"" for scope, label in SCOPE_LABELS.items() if scope != PHOTOS_SCOPE) + ". Click **Continue**.",
+        "   The page then says Google is connected. Call `whoami` to confirm; `connect` with `wait` set "
         "(seconds) blocks until the user finishes instead.",
         "",
         "## Afterwards",
         "- More Google accounts: `connect` with another `account` name, using the same client. `accounts` lists them; "
         "`set_default` picks the one tools use without `account`.",
+        "- Google Photos: `connect` with `photos` set, once per account. The user then picks photos in Google's own "
+        "page (`photos pick`); nothing else of the library is visible.",
         "- \"Access blocked: ... has not completed the Google verification process\" means the address is not a test "
         "user and the app is still in Testing: add it in step 4.",
         "- \"... API has not been used in project ... or it is disabled\": enable that API (step 2) in the client's project.",
@@ -202,8 +209,8 @@ def consent(client: dict, scopes: list[str], report, *, login_hint: str | None =
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
-            self.wfile.write(_page("Google Drive is connected", "You can close this tab and go back to Claude.") if ok
-                             else _page("Google Drive is not connected", "Go back to Claude and ask it to connect again."))
+            self.wfile.write(_page("Google is connected", "You can close this tab and go back to Claude.") if ok
+                             else _page("Google is not connected", "Go back to Claude and ask it to connect again."))
 
         def log_message(self, *args):
             pass

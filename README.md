@@ -2,12 +2,13 @@
 
 **Visibility: public.**
 
-Terminal access to Google Drive, Docs, Sheets, Chat and Calendar using a desktop OAuth
+Terminal access to Google Drive, Docs, Sheets, Chat, Calendar and picked Google Photos using a desktop OAuth
 token. Search (including raw Drive v3 `q=`, `fullText`, `modifiedTime`, shared
 drives), read docs, download files, rename, extract PDFs, read/write Sheets, and
 read and post to Google Chat spaces, including the chats of Google Meet calls,
 and manage Google Calendar: agenda, free slots, create, move, delete, answer
-invitations.
+invitations. Google Photos the user picks in Google's own page are downloaded in
+full size (`photos pick`); the rest of the library stays unreadable.
 
 The tool is exposed both as a standalone CLI and as a
 [Claude Code](https://claude.com/claude-code) skill (see

@@ -5,13 +5,15 @@ description: >
   files in Google Drive, read spreadsheets, read PDFs, extract data, or
   fill/compute Google Sheets formulas, read Google Chat spaces and the chat of
   a Google Meet call, or read and manage Google Calendar (agenda, event details,
-  free slots, create / move / delete events, accept or decline invitations).
+  free slots, create / move / delete events, accept or decline invitations), or
+  save photos the user picks in Google Photos.
   Triggers: "read google doc", "find spreadsheet", "search drive", "fill sheet
   from PDF", "compute sheet", "extract PDF to sheets", "gdrive", "read sheet",
   "update sheet", "google docs", "google drive", "meet chat", "what was said in
   the meeting chat", "google chat", "my calendar", "what's on my agenda",
   "when am I free", "find a slot with", "book a meeting", "schedule a call",
-  "move this meeting", "cancel the meeting", "accept the invite".
+  "move this meeting", "cancel the meeting", "accept the invite",
+  "google photos", "get photos from my google photos".
 allowed-tools:
   - Bash
   - Read
@@ -143,6 +145,8 @@ gdrive auth login --account <name> --login-hint <email>
 - `https://www.googleapis.com/auth/chat.messages.readonly`
 - `https://www.googleapis.com/auth/chat.messages.create`
 - `https://www.googleapis.com/auth/calendar`
+- `https://www.googleapis.com/auth/photospicker.mediaitems.readonly` (`connect --photos`
+  only, in a separate `photos_token.json`)
 
 A token connected before the Chat or Calendar scopes existed keeps working for
 Drive and Sheets; `chat` and `calendar` commands (and `chat send --yes` on a
@@ -153,8 +157,8 @@ token without the create scope) then fail naming
 
 1. Go to [Google Cloud Console](https://console.cloud.google.com/)
 2. Create or select a project
-3. Enable **Google Drive API**, **Google Sheets API**, **Google Chat API** and
-   **Google Calendar API**
+3. Enable **Google Drive API**, **Google Sheets API**, **Google Chat API**,
+   **Google Calendar API** and, for `photos`, **Google Photos Picker API**
 4. Create **OAuth 2.0 Client ID** (Desktop application)
 5. Download the JSON and save it under the per-user config dir — **never inside
    the skill directory, which is a git repo**:
@@ -297,6 +301,25 @@ gdrive --account foo chat read spaces/AAAAbCdEfGh --since 2026-11-24T10:00:00Z -
 gdrive --account foo chat send 'Weekly Sync' 'Slides: https://...' --latest
 gdrive --account foo chat send spaces/AAAAbCdEfGh --file msg.md --yes --json
 ```
+
+### Google Photos Operations
+
+Google lets no app list or search a library (since March 2025): the user picks
+the photos in Google Photos, where search by name, place or face works, and the
+CLI saves those. The link also opens on the user's phone, signed in to the same
+Google account.
+
+```bash
+gdrive --account foo connect --photos --wait 120       # once: a sign-in of its own, Drive's token is untouched
+gdrive --account foo photos pick -o ~/Pictures/trip    # opens the picker, waits, saves the originals
+gdrive --account foo photos pick --json                # just the link and the session id, at once
+gdrive --account foo photos download SESSION_ID -o out --wait 300 --json
+gdrive --account foo photos pick -o out --max 30 --size 2048   # JPEG, longest side 2048 px
+```
+
+Files are named `<original name>_<8 hex digits of the item>`, so a second run
+keeps what is there. Photos keep their EXIF without the place; videos come as
+Google's high-quality transcode.
 
 ### Calendar Operations
 
